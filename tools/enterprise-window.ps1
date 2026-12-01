@@ -604,25 +604,41 @@ function Start-IndependentProcess([string]$CommandLine, [string]$WorkingDirector
     return $process
 }
 
+function Format-NativeProcessArgument([string]$Value) {
+    if ($Value -match '["\r\n]') { throw 'Invalid observer path' }
+    $trailingSlashes = $Value.Length - $Value.TrimEnd('\').Length
+    '"' + $Value + ('\' * $trailingSlashes) + '"'
+}
+
+function Format-RunHelperCommandLine([string]$PowershellPath, [string]$HelperPath, [string]$Directory, [string]$HelperAction, [string]$Specification, [string]$Id) {
+    if ($HelperAction -notin @('watch','recover_watch','job_lease')) { throw 'Invalid observer action' }
+    $parsedId = [guid]::Empty
+    if (-not [guid]::TryParseExact($Id, 'D', [ref]$parsedId)) { throw 'Invalid runId' }
+    foreach ($path in @($HelperPath, $PowershellPath, $Directory, $Specification)) {
+        if ($path -match '["\r\n]') { throw 'Invalid observer path' }
+    }
+    $physicalStore = Split-Path -Parent $Directory
+    if (-not $physicalStore) { throw 'Invalid observer path' }
+    $commandLine = (Format-NativeProcessArgument $PowershellPath) +
+        ' -NoProfile -NonInteractive -WindowStyle Hidden -File ' +
+        (Format-NativeProcessArgument $HelperPath) +
+        ' -Action ' + $HelperAction +
+        ' -RunId ' + $parsedId.ToString('D') +
+        ' -StoreRoot ' + (Format-NativeProcessArgument $physicalStore)
+    if ($Specification) {
+        $commandLine += ' -SpecPath ' + (Format-NativeProcessArgument $Specification)
+    }
+    return $commandLine
+}
+
 function Start-RunHelper([string]$Directory, [string]$HelperAction, [string]$Specification, [string]$Id) {
     $helper = Join-Path $PSScriptRoot 'enterprise-window.ps1'
     $powershell = Join-Path ([Environment]::GetEnvironmentVariable('SystemRoot')) 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $log = Join-Path $Directory ('owner-' + $HelperAction + '.log')
-    foreach ($path in @($helper, $powershell, $Directory, $Specification)) {
-        if ($path -match '["\r\n]') { throw 'Invalid observer path' }
-    }
     $null = Get-RunDirectory $Id
-    # Capture startup errors as well as native receipts. Paths are literal PowerShell strings;
-    # the command never contains the 1C launch specification or credentials.
-    $invoke = "& '" + $helper.Replace("'", "''") + "' -Action " + $HelperAction + ' -RunId ' + $Id
-    $physicalStore = Split-Path -Parent $Directory
-    $invoke += " -StoreRoot '" + $physicalStore.Replace("'", "''") + "'"
-    if ($Specification) { $invoke += " -SpecPath '" + $Specification.Replace("'", "''") + "'" }
-    $invoke += " *> '" + $log.Replace("'", "''") + "'"
-    $literalLog = "'" + $log.Replace("'", "''") + "'"
-    $bootstrap = '[IO.File]::WriteAllText(' + $literalLog + ', "Starting native owner"); try { ' + $invoke + ' } catch { [IO.File]::AppendAllText(' + $literalLog + ', $_.Exception.ToString()); exit 1 }'
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
-    $commandLine = '"' + $powershell + '" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' + $encoded
+    # Pass the script path and run parameters in plain -File form without Base64 command encoding:
+    # EDR/SIEM process correlation inspects the exact helper invocation, while 1C launch specifications
+    # and credentials remain inside the private run directory.
+    $commandLine = Format-RunHelperCommandLine $powershell $helper $Directory $HelperAction $Specification $Id
     Start-IndependentProcess $commandLine $PSScriptRoot
 }
 
@@ -1318,13 +1334,31 @@ function Invoke-EnterpriseRun {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-EnterpriseRun | ConvertTo-Json -Depth 12 -Compress }
+    $ownerLog = $null
+    try {
+        if ($Action -in @('watch','recover_watch','job_lease')) {
+            $ownerDirectory = Get-RunDirectory $RunId
+            if ([IO.Directory]::Exists($ownerDirectory)) {
+                $ownerLog = Join-Path $ownerDirectory ('owner-' + $Action + '.log')
+                [IO.File]::WriteAllText($ownerLog, 'Starting native owner', [Text.UTF8Encoding]::new($false))
+            }
+            $null = Invoke-EnterpriseRun
+        } else {
+            Invoke-EnterpriseRun | ConvertTo-Json -Depth 12 -Compress
+        }
+    }
     catch {
         $failure = $_.Exception.Message
-        $directory = Get-RunDirectory $RunId
-        if ([IO.Directory]::Exists($directory)) {
-            Write-RunJson (Join-Path $directory ('owner-error-' + $Action + '.json')) @{
-                action = $Action; error = $failure; at = [DateTime]::UtcNow.ToString('o')
+        if ($ownerLog) {
+            [IO.File]::AppendAllText($ownerLog, ([Environment]::NewLine + $_.Exception.ToString()), [Text.UTF8Encoding]::new($false))
+        }
+        $parsedId = [guid]::Empty
+        if ([guid]::TryParseExact($RunId, 'D', [ref]$parsedId)) {
+            $directory = Get-RunDirectory $RunId
+            if ([IO.Directory]::Exists($directory)) {
+                Write-RunJson (Join-Path $directory ('owner-error-' + $Action + '.json')) @{
+                    action = $Action; error = $failure; at = [DateTime]::UtcNow.ToString('o')
+                }
             }
         }
         [Console]::Error.WriteLine($failure); exit 1

@@ -472,6 +472,45 @@ try {
 } finally { Remove-Item -LiteralPath $unknownRoot -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host 'PASS: unknown runId answers instead of failing'
 
+# Helper startup builds a plain -File command line without Base64 -EncodedCommand obfuscation,
+# quotes paths with spaces and trailing backslashes safely for CommandLineToArgvW, and rejects quotes/newlines.
+$helperSource = [IO.File]::ReadAllText($Helper, [Text.Encoding]::UTF8)
+Assert-Equal ($helperSource -notmatch '(?i)-EncodedCommand\b|-enc\b|ToBase64String') $true 'Supervisor script never uses Base64 -EncodedCommand'
+$sampleRunId = '11111111-2222-3333-4444-555555555555'
+$watchCmd = Format-RunHelperCommandLine `
+    'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
+    'C:\Users\Test User\Tools\enterprise-window.ps1' `
+    ('C:\Users\Test User\AppData\Local\VanessaRunner\runs\' + $sampleRunId) `
+    'watch' `
+    ('C:\Users\Test User\AppData\Local\VanessaRunner\runs\' + $sampleRunId + '\launch.json') `
+    $sampleRunId
+Assert-Equal $watchCmd (
+    '"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -File ' +
+    '"C:\Users\Test User\Tools\enterprise-window.ps1" -Action watch -RunId 11111111-2222-3333-4444-555555555555 ' +
+    '-StoreRoot "C:\Users\Test User\AppData\Local\VanessaRunner\runs" ' +
+    '-SpecPath "C:\Users\Test User\AppData\Local\VanessaRunner\runs\11111111-2222-3333-4444-555555555555\launch.json"'
+) 'Watch helper command line uses plain -File with quoted paths'
+$leaseCmd = Format-RunHelperCommandLine `
+    'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
+    'C:\Tools\enterprise-window.ps1' `
+    ('C:\Users\Test User\AppData\Local\VanessaRunner\runs\' + $sampleRunId) `
+    'job_lease' `
+    '' `
+    $sampleRunId
+Assert-Equal ($leaseCmd -notmatch '-SpecPath') $true 'Empty specification omits -SpecPath'
+Assert-Equal (Format-NativeProcessArgument 'C:\Store Root\') '"C:\Store Root\\"' 'Trailing backslash is doubled before closing quote for CommandLineToArgvW'
+foreach ($badCase in @(
+    @{ ps = 'C:\Windows\powershell.exe'; helper = 'C:\bad"path\h.ps1'; dir = 'C:\Runs\' + $sampleRunId; action = 'watch'; spec = ''; id = $sampleRunId },
+    @{ ps = 'C:\Windows\powershell.exe'; helper = 'C:\ok\h.ps1'; dir = 'C:\Runs\' + $sampleRunId; action = 'launch'; spec = ''; id = $sampleRunId },
+    @{ ps = 'C:\Windows\powershell.exe'; helper = 'C:\ok\h.ps1'; dir = 'C:\Runs\bad'; action = 'watch'; spec = ''; id = 'not-a-guid' }
+)) {
+    $threw = $false
+    try { $null = Format-RunHelperCommandLine $badCase.ps $badCase.helper $badCase.dir $badCase.action $badCase.spec $badCase.id }
+    catch { $threw = $true }
+    Assert-Equal $threw $true 'Malformed helper startup parameter is rejected'
+}
+Write-Host 'PASS: plain -File helper command line without -EncodedCommand'
+
 & (Join-Path $PSScriptRoot 'enterprise-recovery.ps1') -Helper $Helper
 
 # Native fixture assemblies are process-local; unload before deleting their executable.

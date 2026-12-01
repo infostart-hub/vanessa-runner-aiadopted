@@ -66,6 +66,7 @@ public static class RecoveryFixture {
     }
     Write-RunJson (Join-Path $directory 'state.json') $state
     Start-JobLease $directory $state
+    Assert-Recovery ([IO.File]::Exists((Join-Path $directory 'owner-job_lease.log'))) 'Direct -File job_lease helper writes its startup owner log'
     $leaseRecord = Read-RunJson (Join-Path $directory 'job-lease.json'); $lease = Get-Process -Id $leaseRecord.pid
     Assert-Recovery ($lease.StartTime.ToUniversalTime().Ticks.ToString() -eq $leaseRecord.startTicks) 'Lease process identity mismatch'
     [IO.File]::WriteAllText((Join-Path $directory 'observer-release'), '')
@@ -117,6 +118,7 @@ try {
     $refused = Wait-RunState $directory 'failed'
     Assert-Recovery ($refused.cleanupStatus -eq 'exited' -and $refused.activeProcessCount -eq 0) 'Pre-launch refusal must confirm actual cleanup'
     Assert-Recovery ($refused.result -eq 'failed' -and -not $refused.pid) 'Refused executable must not launch or pass a client'
+    Assert-Recovery ([IO.File]::Exists((Join-Path $directory 'owner-watch.log'))) 'Direct -File watch helper writes its startup owner log'
     Assert-Recovery ($refusedObserver.WaitForExit(10000)) 'Refused launch observer must exit'
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
